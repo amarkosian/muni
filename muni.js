@@ -24,6 +24,11 @@ document.addEventListener('DOMContentLoaded', () => {
     const routeSelect = document.getElementById('route-select');
     const loader = document.getElementById('loader');
     const refreshButton = document.getElementById('refresh');
+    const trackingControls = document.getElementById('vehicle-tracking');
+    const trackingStatus = document.getElementById('vehicle-tracking-status');
+    const stopTracking = document.getElementById('stop-tracking');
+    let trackedVehicleRef = '';
+    let hasCenteredOnVehicle = false;
 
     // --- Map Initialization ---
     // Create a Leaflet map and add an OpenStreetMap tile layer.
@@ -161,7 +166,7 @@ document.addEventListener('DOMContentLoaded', () => {
         lastLocationTimestamp = Date.now();
 
         // Center map only once on the user's location for better UX.
-        if (!isInitialLocationSet) {
+        if (!isInitialLocationSet && !trackedVehicleRef) {
             map.setView([lat, lng], 16); // closer zoom focused on the user
             isInitialLocationSet = true;
         }
@@ -421,10 +426,12 @@ document.addEventListener('DOMContentLoaded', () => {
      * @param {string} routeId
      */
     async function fetchAndDisplayStops(routeId) {
+        const requestedHash = location.hash;
         const url = `https://api.511.org/transit/stops?api_key=${API_KEY}&operator_id=${AGENCY}&line_id=${routeId}&format=json`;
         try {
             const response = await fetch(url);
             const data = await response.json();
+            if (location.hash !== requestedHash) return;
             // The API nests stop data under Contents -> dataObjects -> ScheduledStopPoint
             const stops = data.Contents?.dataObjects?.ScheduledStopPoint || [];
 
@@ -469,6 +476,7 @@ document.addEventListener('DOMContentLoaded', () => {
      * @param {string} routeId
      */
     async function fetchAndDisplayVehicles(routeId) {
+        const requestedHash = location.hash;
         // Track vehicles seen in this fetch cycle so we can remove stale ones later.
         const vehiclesToKeep = new Set();
 
@@ -485,15 +493,20 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const response = await fetch(url, { cache: 'no-cache' });
             const data = await response.json();
+            if (location.hash !== requestedHash) return;
+            if (!response.ok) throw new Error(`Vehicle feed returned HTTP ${response.status}`);
             // API places vehicles under Siri -> ServiceDelivery -> VehicleMonitoringDelivery -> VehicleActivity
             const allVehicles = data.Siri?.ServiceDelivery?.VehicleMonitoringDelivery?.VehicleActivity || [];
 
-            // Filter vehicles to the selected route's line id
-            const routeVehicles = allVehicles.filter(v => v.MonitoredVehicleJourney?.LineRef === routeId);
+            const visibleVehicles = allVehicles.filter(({ MonitoredVehicleJourney: journey }) =>
+                journey && (trackedVehicleRef
+                    ? String(journey.VehicleRef) === trackedVehicleRef
+                    : journey.LineRef === routeId)
+            );
 
-            routeVehicles.forEach(vehicle => {
+            visibleVehicles.forEach(vehicle => {
                 const journey = vehicle.MonitoredVehicleJourney;
-                const vehicleRef = journey.VehicleRef; // unique per vehicle
+                const vehicleRef = String(journey.VehicleRef ?? ''); // unique per vehicle
                 const newLat = journey.VehicleLocation?.Latitude;
                 const newLng = journey.VehicleLocation?.Longitude;
 
@@ -509,14 +522,20 @@ document.addEventListener('DOMContentLoaded', () => {
                         + `<b>Occupancy:</b> ${journey.Occupancy}<br>`
                         + `<b>VehicleLocation:</b> ${journey.VehicleLocation.Latitude}, ${journey.VehicleLocation.Longitude}`;
 
+                    if (!trackedVehicleRef && vehicleRef) {
+                        const params = new URLSearchParams({ route: routeId, vehicle: vehicleRef });
+                        popUpHtml += `<br><a href="#?${params}" target="_blank" rel="noopener">Track this vehicle</a>`;
+                    }
+
                     // If marker already exists, update its position and styling.
                     if (currentVehicleMarkers.has(vehicleRef)) {
                         const existingMarker = currentVehicleMarkers.get(vehicleRef);
                         existingMarker.setLatLng([newLat, newLng]);
+                        existingMarker.getPopup().setLatLng([newLat, newLng]);
                         existingMarker.setStyle({
                             radius: 8, color: 'white', weight: 2, fillColor: color, fillOpacity: 0.9
                         });
-                        existingMarker.bindPopup(popUpHtml);
+                        existingMarker.setPopupContent(popUpHtml);
                     } else {
                         // New vehicle: create marker and add to the vehicle layer.
                         const newMarker = L.circleMarker([newLat, newLng], {
@@ -528,6 +547,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             });
 
+            if (trackedVehicleRef) {
+                const marker = currentVehicleMarkers.get(trackedVehicleRef);
+                if (marker && vehiclesToKeep.has(trackedVehicleRef)) {
+                    map.setView(marker.getLatLng(), hasCenteredOnVehicle ? map.getZoom() : 16);
+                    hasCenteredOnVehicle = true;
+                    trackingStatus.textContent = `Tracking vehicle ${trackedVehicleRef}.`;
+                } else {
+                    trackingStatus.textContent = `Vehicle ${trackedVehicleRef} is temporarily unavailable.`;
+                }
+            }
+
             // Remove any markers that were not present in the latest API response.
             currentVehicleMarkers.forEach((marker, vehicleRef) => {
                 if (!vehiclesToKeep.has(vehicleRef)) {
@@ -537,6 +567,10 @@ document.addEventListener('DOMContentLoaded', () => {
             });
 
         } catch (error) {
+            if (location.hash !== requestedHash) return;
+            if (trackedVehicleRef) {
+                trackingStatus.textContent = `Could not update vehicle ${trackedVehicleRef}.`;
+            }
             console.error(`Failed to fetch vehicles for route ${routeId}:`, error);
             // If a network error occurs, restore a sensible color for previously-dimmed markers
             currentVehicleMarkers.forEach((marker) => {
@@ -596,8 +630,17 @@ document.addEventListener('DOMContentLoaded', () => {
             vehicleUpdateInterval = null;
         }
 
-        // Remove leading '#' from the hash
-        const routeId = location.hash.replace('#', '');
+        const requestedHash = location.hash;
+        const params = requestedHash.startsWith('#?') ? new URLSearchParams(requestedHash.slice(2)) : null;
+        const routeId = params ? params.get('route') || '' : requestedHash.slice(1);
+        const validRoute = Array.from(routeSelect.options).some(option => option.value === routeId);
+        trackedVehicleRef = validRoute ? params?.get('vehicle') || '' : '';
+        hasCenteredOnVehicle = false;
+        trackingControls.hidden = !trackedVehicleRef;
+        if (trackedVehicleRef) {
+            trackingStatus.textContent = `Locating vehicle ${trackedVehicleRef}…`;
+            stopTracking.href = `#${routeId}`;
+        }
 
         // Reset displayed data
         stopLayer.clearLayers();
@@ -605,7 +648,7 @@ document.addEventListener('DOMContentLoaded', () => {
         currentVehicleMarkers.clear();
 
         // Ensure the selected route exists in the dropdown before proceeding
-        if (routeId && routeSelect.querySelector(`option[value="${routeId}"]`)) {
+        if (routeId && validRoute) {
             routeSelect.value = routeId;
             toggleLoader(true);
 
@@ -614,6 +657,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 fetchAndDisplayStops(routeId),
                 fetchAndDisplayVehicles(routeId)
             ]);
+
+            if (location.hash !== requestedHash) return;
 
             // Start periodic updates for vehicles only, respecting the computed interval.
             vehicleUpdateInterval = setInterval(() => {
@@ -626,6 +671,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } else {
             // No valid route selected: reset dropdown to empty state.
             routeSelect.value = "";
+            toggleLoader(false);
         }
     }
 
