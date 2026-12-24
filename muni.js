@@ -368,18 +368,19 @@ document.addEventListener('DOMContentLoaded', () => {
      * @returns {Promise<string>} HTML content for the popup.
      */
     async function fetchStopPredictions(stopId) {
-        const url = `https://api.511.org/transit/stoptimetable?api_key=${API_KEY}&operatorref=${AGENCY}&monitoringref=${stopId}&format=json`;
+        const url = `https://api.511.org/transit/StopMonitoring?api_key=${API_KEY}&agency=${AGENCY}&stopCode=${encodeURIComponent(stopId)}&format=json`;
         try {
-            const response = await fetch(url, { cache: 'no-cache' });
+            // Bypass cached predictions so the browser skips conditional revalidation.
+            const response = await fetch(url, { cache: 'no-store' });
             if (!response.ok) {
                 console.error(`Prediction fetch failed for stop ${stopId}: HTTP ${response.status}`);
                 return 'Could not load arrival predictions.';
             }
             const data = await response.json();
-            const visits = data?.Siri?.ServiceDelivery?.StopTimetableDelivery?.TimetabledStopVisit;
+            const visits = data?.ServiceDelivery?.StopMonitoringDelivery?.MonitoredStopVisit;
 
             if (!visits || visits.length === 0) {
-                return 'No upcoming arrivals scheduled.';
+                return 'No upcoming arrivals reported.';
             }
 
             // Limit to a reasonable number of predictions
@@ -387,10 +388,9 @@ document.addEventListener('DOMContentLoaded', () => {
             let predictionsHtml = '<b>Upcoming Arrivals:</b><ul style="list-style-type: none; padding-left: 0;">';
 
             visits.slice(0, maxPredictions).forEach(visit => {
-                const journey = visit.TargetedVehicleJourney;
-                const call = journey.TargetedCall;
-                // ExpectedArrivalTime includes real-time data; AimedArrivalTime is scheduled. Prioritize expected.
-                const arrivalTimeStr = call.AimedArrivalTime;
+                const journey = visit.MonitoredVehicleJourney;
+                const call = journey?.MonitoredCall;
+                const arrivalTimeStr = call?.ExpectedArrivalTime || call?.AimedArrivalTime;
                 if (!arrivalTimeStr) return;
 
                 const arrivalTime = new Date(arrivalTimeStr);
